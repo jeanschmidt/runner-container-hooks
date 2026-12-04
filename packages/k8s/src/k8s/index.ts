@@ -23,6 +23,14 @@ import {
   WORK_VOLUME
 } from './utils'
 import * as shlex from 'shlex'
+import {
+  errorMessage,
+  httpStatusOf,
+  isTransientK8sError,
+  isUnsentK8sError,
+  k8sApiRetry,
+  retryWithBackoff
+} from './retry'
 
 const kc = new k8s.KubeConfig()
 
@@ -441,10 +449,16 @@ export async function createJobPod(
     mergePodSpecWithOptions(appPod.spec, extension.spec)
   }
 
-  return await k8sApi.createNamespacedPod({
-    namespace: namespace(),
-    body: appPod
-  })
+  return await createPod(appPod)
+}
+
+async function createPod(pod: k8s.V1Pod): Promise<k8s.V1Pod> {
+  return k8sApiRetry(
+    `create pod ${pod.metadata?.name}`,
+    async () =>
+      k8sApi.createNamespacedPod({ namespace: namespace(), body: pod }),
+    isUnsentK8sError
+  )
 }
 
 export async function createContainerStepPod(
@@ -494,18 +508,35 @@ export async function createContainerStepPod(
     mergePodSpecWithOptions(appPod.spec, extension.spec)
   }
 
-  return await k8sApi.createNamespacedPod({
-    namespace: namespace(),
-    body: appPod
-  })
+  return await createPod(appPod)
 }
 
 export async function deletePod(name: string): Promise<void> {
-  await k8sApi.deleteNamespacedPod({
-    name,
-    namespace: namespace(),
-    gracePeriodSeconds: 0
-  })
+  await k8sApiRetry(`delete pod ${name}`, async attempt =>
+    ignoreNotFoundAfterRetry(attempt, async () =>
+      k8sApi.deleteNamespacedPod({
+        name,
+        namespace: namespace(),
+        gracePeriodSeconds: 0
+      })
+    )
+  )
+}
+
+// A delete that failed in transit may still have landed: a 404 on a later
+// attempt means the object is gone, which is what the caller asked for.
+async function ignoreNotFoundAfterRetry(
+  attempt: number,
+  fn: () => Promise<unknown>
+): Promise<void> {
+  try {
+    await fn()
+  } catch (error) {
+    if (attempt > 1 && httpStatusOf(error) === 404) {
+      return
+    }
+    throw error
+  }
 }
 
 /**
@@ -529,24 +560,21 @@ export async function execPodStepWithRetry(
   maxAttempts = 6,
   initialDelayMs = 1000
 ): Promise<number> {
-  let lastError: Error | undefined
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await execPodStep(command, podName, containerName)
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error))
-      if (attempt < maxAttempts) {
-        const delay = initialDelayMs * Math.pow(3, attempt - 1)
-        core.debug(
-          `execPodStepWithRetry(${description}): attempt ${attempt}/${maxAttempts} failed (${lastError.message}), retrying in ${delay}ms`
-        )
-        await sleep(delay)
+  try {
+    return await retryWithBackoff(
+      async () => execPodStep(command, podName, containerName),
+      {
+        description: `execPodStepWithRetry(${description})`,
+        maxAttempts,
+        initialDelayMs,
+        log: core.debug
       }
-    }
+    )
+  } catch (error) {
+    throw new Error(
+      `execPodStepWithRetry(${description}) failed after ${maxAttempts} attempts: ${errorMessage(error)}`
+    )
   }
-  throw new Error(
-    `execPodStepWithRetry(${description}) failed after ${maxAttempts} attempts: ${lastError?.message}`
-  )
 }
 
 export async function execPodStepOutputWithRetry(
@@ -565,30 +593,29 @@ export async function execPodStepOutputWithRetry(
     maxAttempts = 6,
     initialDelayMs = 1000
   } = options
-  let lastError: Error | undefined
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const result = await execPodStepOutput(command, podName, containerName)
-      if (!retryOnNonZeroExit || result.exitCode === 0) {
-        return result
+  try {
+    return await retryWithBackoff(
+      async () => {
+        const result = await execPodStepOutput(command, podName, containerName)
+        if (!retryOnNonZeroExit || result.exitCode === 0) {
+          return result
+        }
+        throw new Error(
+          `non-zero exit code ${result.exitCode} (stdout: ${result.stdout || 'none'})`
+        )
+      },
+      {
+        description: `execPodStepOutputWithRetry(${description})`,
+        maxAttempts,
+        initialDelayMs,
+        log: core.debug
       }
-      lastError = new Error(
-        `non-zero exit code ${result.exitCode} (stdout: ${result.stdout || 'none'})`
-      )
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error))
-    }
-    if (attempt < maxAttempts) {
-      const delay = initialDelayMs * Math.pow(3, attempt - 1)
-      core.debug(
-        `execPodStepOutputWithRetry(${description}): attempt ${attempt}/${maxAttempts} failed (${lastError?.message}), retrying in ${delay}ms`
-      )
-      await sleep(delay)
-    }
+    )
+  } catch (error) {
+    throw new Error(
+      `execPodStepOutputWithRetry(${description}) failed after ${maxAttempts} attempts: ${errorMessage(error)}`
+    )
   }
-  throw new Error(
-    `execPodStepOutputWithRetry(${description}) failed after ${maxAttempts} attempts: ${lastError?.message}`
-  )
 }
 
 export async function execPodStep(
@@ -1373,10 +1400,12 @@ export async function createDockerSecret(
     )
   }
 
-  return await k8sApi.createNamespacedSecret({
-    namespace: namespace(),
-    body: secret
-  })
+  return await k8sApiRetry(
+    `create secret ${secretName}`,
+    async () =>
+      k8sApi.createNamespacedSecret({ namespace: namespace(), body: secret }),
+    isUnsentK8sError
+  )
 }
 
 export async function createSecretForEnvs(envs: {
@@ -1408,17 +1437,20 @@ export async function createSecretForEnvs(envs: {
 }
 
 export async function deleteSecret(name: string): Promise<void> {
-  await k8sApi.deleteNamespacedSecret({
-    name,
-    namespace: namespace()
-  })
+  await k8sApiRetry(`delete secret ${name}`, async attempt =>
+    ignoreNotFoundAfterRetry(attempt, async () =>
+      k8sApi.deleteNamespacedSecret({ name, namespace: namespace() })
+    )
+  )
 }
 
 export async function pruneSecrets(): Promise<void> {
-  const secretList = await k8sApi.listNamespacedSecret({
-    namespace: namespace(),
-    labelSelector: new RunnerInstanceLabel().toString()
-  })
+  const secretList = await k8sApiRetry('list secrets', async () =>
+    k8sApi.listNamespacedSecret({
+      namespace: namespace(),
+      labelSelector: new RunnerInstanceLabel().toString()
+    })
+  )
   if (!secretList.items.length) {
     return
   }
@@ -1575,10 +1607,7 @@ async function getPodPhase(name: string): Promise<PodPhase> {
     PodPhase.FAILED,
     PodPhase.UNKNOWN
   ])
-  const pod = await k8sApi.readNamespacedPod({
-    name,
-    namespace: namespace()
-  })
+  const pod = await getPodByName(name)
 
   if (!pod.status?.phase || !podPhaseLookup.has(pod.status.phase)) {
     return PodPhase.UNKNOWN
@@ -1621,10 +1650,12 @@ export async function getPodLogs(
 }
 
 export async function prunePods(): Promise<void> {
-  const podList = await k8sApi.listNamespacedPod({
-    namespace: namespace(),
-    labelSelector: new RunnerInstanceLabel().toString()
-  })
+  const podList = await k8sApiRetry('list pods', async () =>
+    k8sApi.listNamespacedPod({
+      namespace: namespace(),
+      labelSelector: new RunnerInstanceLabel().toString()
+    })
+  )
   if (!podList.items.length) {
     return
   }
@@ -1646,25 +1677,47 @@ export async function getPodStatus(
   return pod.status
 }
 
-export async function isAuthPermissionsOK(): Promise<boolean> {
+function selfSubjectAccessReview(
+  resource: (typeof requiredPermissions)[number],
+  verb: string
+): k8s.V1SelfSubjectAccessReview {
   const sar = new k8s.V1SelfSubjectAccessReview()
-  const asyncs: Promise<k8s.V1SelfSubjectAccessReview>[] = []
-  for (const resource of requiredPermissions) {
-    for (const verb of resource.verbs) {
-      sar.spec = new k8s.V1SelfSubjectAccessReviewSpec()
-      sar.spec.resourceAttributes = new k8s.V1ResourceAttributes()
-      sar.spec.resourceAttributes.verb = verb
-      sar.spec.resourceAttributes.namespace = namespace()
-      sar.spec.resourceAttributes.group = resource.group
-      sar.spec.resourceAttributes.resource = resource.resource
-      sar.spec.resourceAttributes.subresource = resource.subresource
-      asyncs.push(
-        k8sAuthorizationV1Api.createSelfSubjectAccessReview({ body: sar })
+  sar.spec = new k8s.V1SelfSubjectAccessReviewSpec()
+  sar.spec.resourceAttributes = new k8s.V1ResourceAttributes()
+  sar.spec.resourceAttributes.verb = verb
+  sar.spec.resourceAttributes.namespace = namespace()
+  sar.spec.resourceAttributes.group = resource.group
+  sar.spec.resourceAttributes.resource = resource.resource
+  sar.spec.resourceAttributes.subresource = resource.subresource
+  return sar
+}
+
+export async function isAuthPermissionsOK(): Promise<boolean> {
+  let pending = requiredPermissions.flatMap(resource =>
+    resource.verbs.map(verb => selfSubjectAccessReview(resource, verb))
+  )
+  // Each attempt re-sends only the reviews that failed transiently, after
+  // every request of the attempt has settled.
+  return k8sApiRetry('check service account permissions', async () => {
+    const results = await Promise.allSettled(
+      pending.map(async body =>
+        k8sAuthorizationV1Api.createSelfSubjectAccessReview({ body })
       )
+    )
+    if (
+      results.some(r => r.status === 'fulfilled' && !r.value.status?.allowed)
+    ) {
+      return false
     }
-  }
-  const responses = await Promise.all(asyncs)
-  return responses.every(resp => resp.status?.allowed)
+    const failed = results.flatMap((r, i) =>
+      r.status === 'rejected' ? [{ body: pending[i], error: r.reason }] : []
+    )
+    if (!failed.length) {
+      return true
+    }
+    pending = failed.map(f => f.body)
+    throw (failed.find(f => !isTransientK8sError(f.error)) ?? failed[0]).error
+  })
 }
 
 export async function isPodContainerAlpine(
@@ -1767,8 +1820,7 @@ export function containerPorts(
 }
 
 export async function getPodByName(name: string): Promise<k8s.V1Pod> {
-  return await k8sApi.readNamespacedPod({
-    name,
-    namespace: namespace()
-  })
+  return await k8sApiRetry(`read pod ${name}`, async () =>
+    k8sApi.readNamespacedPod({ name, namespace: namespace() })
+  )
 }
