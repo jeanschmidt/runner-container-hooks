@@ -908,7 +908,8 @@ export async function localCalculateOutputHashSorted(
 export async function execCpToPod(
   podName: string,
   runnerPath: string,
-  containerPath: string
+  containerPath: string,
+  options: { stageAction?: boolean } = {}
 ): Promise<void> {
   core.debug(`Copying ${runnerPath} to pod ${podName} at ${containerPath}`)
 
@@ -925,6 +926,18 @@ export async function execCpToPod(
           `find ${shlex.quote(containerPath)} -type f -exec chmod u+rw {} \\; 2>/dev/null; ` +
           `find ${shlex.quote(containerPath)} -type d -exec chmod u+rwx {} \\; 2>/dev/null`
       ]
+      // A retry must not overlay a partially extracted dependency. Stage on
+      // the same volume and only replace the previous ref after tar succeeds.
+      if (options.stageAction) {
+        command[2] = `set -e
+          dest=${shlex.quote(containerPath)}
+          mkdir -p "$(dirname "$dest")"
+          stage=$(mktemp -d /__w/.action-XXXXXXXX)
+          trap 'rm -rf "$stage"' EXIT
+          tar xf - --no-same-owner -C "$stage"
+          rm -rf "$dest"
+          mv "$stage" "$dest"`
+      }
       const readStream = tar.pack(runnerPath)
       const errStream = new CappedWritable(ERR_STREAM_MAX_BYTES)
       let wsRef: WebSocket | null = null
