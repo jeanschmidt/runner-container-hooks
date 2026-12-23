@@ -1,7 +1,9 @@
-/* eslint-disable @typescript-eslint/no-unused-vars */
 import * as fs from 'fs'
 import * as core from '@actions/core'
-import { RunScriptStepArgs } from 'hooklib'
+import { RunScriptStepArgs, writeToResponseFile } from 'hooklib'
+import type { ActionSync } from './action-sync'
+import { sendNewActions } from '../k8s/action-dependencies'
+import { clearManifests, publishManifests } from '../k8s/action-manifests'
 import { execCpFromPod, execCpToPod, execPodStepWithRetry } from '../k8s'
 import { killRpcJob, rpcPodStep } from '../k8s/rpc'
 import { registerCleanup, unregisterCleanup } from '../safety/process-handlers'
@@ -14,12 +16,16 @@ export interface RunScriptStepState {
   rpcPodIp: string
   rpcPort: number
   rpcToken: string
+  actionSync?: ActionSync
 }
 
 export async function runScriptStep(
   args: RunScriptStepArgs,
-  state: RunScriptStepState
+  state: RunScriptStepState,
+  responseFile?: string
 ): Promise<number> {
+  const sync = state.actionSync
+  if (sync) clearManifests(sync.workspace)
   // Write the entrypoint first. This will be later coppied to the workflow pod
   const { entryPoint, entryPointArgs, environmentVariables } = args
   const { containerPath, runnerPath } = writeRunScript(
@@ -104,6 +110,13 @@ export async function runScriptStep(
   registerCleanup(killOnCancel)
   let exitCode: number
   try {
+    if (sync) {
+      sync.delivered = await sendNewActions(
+        state.jobPod,
+        `${workdir}/_actions`,
+        sync.delivered
+      )
+    }
     exitCode = await rpcPodStep(
       state.rpcPodIp,
       state.rpcPort,
@@ -132,10 +145,17 @@ export async function runScriptStep(
     await execCpFromPod(
       state.jobPod,
       `${containerTemp}/_runner_file_commands`,
-      `${workdir}/_temp`
+      runnerTemp,
+      sync?.podWorkspace
     )
   } catch (error) {
+    if (sync) throw error
     core.warning('Failed to copy _temp from pod')
+  }
+  if (sync) {
+    publishManifests(sync.workspace, `${runnerTemp}/_runner_file_commands`)
+    if (exitCode === 0 && responseFile)
+      writeToResponseFile(responseFile, JSON.stringify({ state }))
   }
 
   return exitCode

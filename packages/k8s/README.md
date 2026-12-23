@@ -35,6 +35,35 @@ rules:
     - `GITHUB_WORKSPACE` is expected to be set to the workspace of the job
 
 
+## Relative composite actions (opt-in, no shared volume)
+
+Set `ACTIONS_RUNNER_LOCAL_ACTIONS_ENABLED=true` on the **runner pod** before
+`prepare_job`. Leave it unset for the original file-command transfer. Use a
+fresh runner workspace and a job image that can run the runner's Node binary
+under `/__e`. No extra Kubernetes permissions or workflow steps are needed.
+
+After checkout at the workspace root, use `uses: ./.github/actions/example`.
+This executes the checkout's version, not a trusted branch. Review job
+permissions and credentials before switching a remote action to a PR checkout.
+
+- After each script or JavaScript step, the hook returns only `action.yml` and
+  `action.yaml` below `.github/actions` alongside the active file commands.
+  It replaces the previous manifest set, including on a second checkout.
+  Invalid or incomplete responses fail the step instead of using stale files.
+- The runner resolves local composites. Before executing their steps, the hook
+  sends newly completed remote dependencies from `_actions` to the job pod.
+  No archive cache or runner changes are required.
+- The hook reserves `.github/actions` in the **runner** workspace and refuses
+  a pre-existing tree. Use regular files, up to 512 manifests, 256 KiB each,
+  2 MiB combined, 16 directory levels and 1,024 characters per relative path.
+  Directory names can contain ASCII letters, digits, dots, `_` and `-`.
+  The 4 MiB encoded bundle limit applies only to manifests. File commands
+  keep their normal tar transfer. Use ephemeral runners: the last mirror
+  disappears with the runner pod, not in a separate cleanup hook.
+- Local JavaScript and Docker actions, container-action steps, nested checkout
+  roots and `hashFiles()` over checkout contents aren't supported in this mode.
+  Restore remote references before disabling the flag on the runner pool.
+
 ## Limitations
 - A [job containers](https://docs.github.com/en/actions/using-jobs/running-jobs-in-a-container) will be required for all jobs
 - Building container actions from a dockerfile is not supported at this time
