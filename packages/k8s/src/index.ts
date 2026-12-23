@@ -44,7 +44,8 @@ async function run(): Promise<void> {
       case Command.RunScriptStep:
         exitCode = await runScriptStep(
           args as RunScriptStepArgs,
-          state as RunScriptStepState
+          state as RunScriptStepState,
+          responseFile
         )
         return process.exit(exitCode)
       case Command.RunContainerStep:

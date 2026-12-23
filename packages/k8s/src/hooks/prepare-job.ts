@@ -37,6 +37,7 @@ import {
 } from './constants'
 import * as crypto from 'crypto'
 import { dirname } from 'path'
+import { prepareActionSync } from './action-sync'
 import { deployRpcServer } from '../k8s/rpc'
 import { sleep } from '../k8s/utils'
 
@@ -236,6 +237,7 @@ function generateResponseFile(
   const response = {
     state: {
       jobPod: appPod.metadata.name,
+      actionSync: prepareActionSync(),
       ...rpcState
     },
     context: {},

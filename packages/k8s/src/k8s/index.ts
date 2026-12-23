@@ -22,6 +22,7 @@ import {
   GITHUB_VOLUME_NAME,
   WORK_VOLUME
 } from './utils'
+import { manifestCommand } from './action-manifests'
 import * as shlex from 'shlex'
 import {
   errorMessage,
@@ -1148,7 +1149,8 @@ export async function execCpToPod(
 export async function execCpFromPod(
   podName: string,
   containerPath: string,
-  parentRunnerPath: string
+  parentRunnerPath: string,
+  manifestWorkspace?: string
 ): Promise<void> {
   const targetRunnerPath = `${parentRunnerPath}/${path.basename(containerPath)}`
   core.debug(
@@ -1193,7 +1195,9 @@ export async function execCpFromPod(
                 namespace(),
                 podName,
                 JOB_CONTAINER_NAME,
-                command,
+                manifestWorkspace
+                  ? manifestCommand(manifestWorkspace, containerPath, command)
+                  : command,
                 writerStream,
                 errStream,
                 null,
